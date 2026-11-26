@@ -6,6 +6,7 @@ use Wenbo\ReqResCrypto\Core\KeyPair;
 use Wenbo\ReqResCrypto\Core\KeyExchange;
 use Wenbo\ReqResCrypto\Core\Sealer;
 use Wenbo\ReqResCrypto\Core\Unsealer;
+use Wenbo\ReqResCrypto\Core\Unsealed;
 use Wenbo\ReqResCrypto\Core\JsonSerializer;
 use Wenbo\ReqResCrypto\Core\ServerKey;
 use Wenbo\ReqResCrypto\Core\Exceptions\CryptoException;
@@ -50,26 +51,28 @@ final class InMemoryKeyProvider implements ServerKeyProviderInterface
 
 final class ArrayNonceStore implements NonceStoreInterface
 {
-    private array $store = [];
+    public array $seen = [];
+    public int $storeCalls = 0;
 
     public function exists(string $nonce): bool
     {
-        return array_key_exists($nonce, $this->store) && $this->store[$nonce] > time();
+        return array_key_exists($nonce, $this->seen) && $this->seen[$nonce] > time();
     }
 
     public function store(string $nonce, int $ttlSeconds): bool
     {
-        if (array_key_exists($nonce, $this->store) && $this->store[$nonce] > time()) {
+        $this->storeCalls++;
+        if (array_key_exists($nonce, $this->seen) && $this->seen[$nonce] > time()) {
             return false;
         }
-        $this->store[$nonce] = time() + $ttlSeconds;
+        $this->seen[$nonce] = time() + $ttlSeconds;
         return true;
     }
 }
 
-// --- 测试套件 ---
+// --- 辅助函数 ---
 
-function buildUnsealer(KeyPair $bob, int $timeWindow = 300): Unsealer
+function buildUnsealer(KeyPair $bob, int $timeWindow = 300, ?ArrayNonceStore $nonceStore = null): Unsealer
 {
     $bobKeyId = $bob->keyId();
 
@@ -84,10 +87,26 @@ function buildUnsealer(KeyPair $bob, int $timeWindow = 300): Unsealer
                 'exchange_secret' => $bob->exchangeSecretKey,
             ],
         ], $bobKeyId),
-        new ArrayNonceStore(),
+        $nonceStore ?? new ArrayNonceStore(),
         new JsonSerializer(),
         $timeWindow,
     );
+}
+
+/** 用指定时间戳构造一条 wire（header 作为 AAD）。 */
+function sealWithTimestamp(KeyPair $from, KeyPair $to, mixed $data, int $timestamp): string
+{
+    $shared = sodium_crypto_scalarmult($from->exchangeSecretKey, $to->exchangePublicKey);
+    $header = chr(2).$from->exchangePublicKey.pack('P', $timestamp);
+    $nonce = random_bytes(SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES);
+    $ciphertext = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt(
+        json_encode($data, JSON_THROW_ON_ERROR),
+        $header,
+        $nonce,
+        $shared,
+    );
+
+    return $header.$nonce.$ciphertext;
 }
 
 // seal → unseal 完整闭环
@@ -106,11 +125,12 @@ test('seal and unseal round trip', function () {
     $unsealer = buildUnsealer($bob);
     $result = $unsealer->unseal($wire);
 
-    expect($result)->toBe($data);
+    expect($result)->toBeInstanceOf(Unsealed::class);
+    expect($result->data)->toBe($data);
 });
 
-// 验证 getClientExchangePubKey
-test('unsealer extracts client exchange pubkey', function () {
+// 公钥随返回值交出，不依赖实例状态
+test('unsealer returns client exchange pubkey without instance state', function () {
     $alice = KeyPair::generate();
     $bob = KeyPair::generate();
 
@@ -122,9 +142,28 @@ test('unsealer extracts client exchange pubkey', function () {
     $wire = $sealer->seal(bin2hex($alice->exchangePublicKey), $alice->exchangeSecretKey, $bob->exchangePublicKey, 'x');
 
     $unsealer = buildUnsealer($bob);
-    $unsealer->unseal($wire);
+    $unsealed = $unsealer->unseal($wire);
 
-    expect($unsealer->getClientExchangePubKey())->toBe($alice->exchangePublicKey);
+    expect($unsealed->clientExchangePublicKey)->toBe($alice->exchangePublicKey);
+});
+
+// 并发：同一个 Unsealer 实例交错解密两个客户端，公钥不串号
+test('unsealer is safe when reused concurrently', function () {
+    $bob = KeyPair::generate();
+    $alice = KeyPair::generate();
+    $carol = KeyPair::generate();
+
+    $sealer = new Sealer(new KeyExchange(), new JsonSerializer());
+    $unsealer = buildUnsealer($bob);
+
+    $wireA = $sealer->seal(bin2hex($alice->exchangePublicKey), $alice->exchangeSecretKey, $bob->exchangePublicKey, ['who' => 'alice']);
+    $wireC = $sealer->seal(bin2hex($carol->exchangePublicKey), $carol->exchangeSecretKey, $bob->exchangePublicKey, ['who' => 'carol']);
+
+    $first = $unsealer->unseal($wireA);
+    $second = $unsealer->unseal($wireC);
+
+    expect($first->clientExchangePublicKey)->toBe($alice->exchangePublicKey);
+    expect($second->clientExchangePublicKey)->toBe($carol->exchangePublicKey);
 });
 
 // 对抗式：截断 wire
@@ -138,7 +177,7 @@ test('unseal rejects truncated wire', function () {
     );
 
     $wire = $sealer->seal(bin2hex($alice->exchangePublicKey), $alice->exchangeSecretKey, $bob->exchangePublicKey, 'x');
-    $truncated = mb_substr($wire, 0, 10, '8bit');
+    $truncated = substr($wire, 0, 10);
 
     $unsealer = buildUnsealer($bob);
 
@@ -189,6 +228,27 @@ test('unseal rejects tampered ciphertext', function () {
         ->toThrow(CryptoException::class);
 });
 
+// 对抗式：篡改 timestamp（header 已进 AAD，必须解密失败）
+test('unseal rejects tampered timestamp', function () {
+    $alice = KeyPair::generate();
+    $bob = KeyPair::generate();
+
+    $sealer = new Sealer(new KeyExchange(), new JsonSerializer());
+    $wire = $sealer->seal(bin2hex($alice->exchangePublicKey), $alice->exchangeSecretKey, $bob->exchangePublicKey, 'x');
+
+    // timestamp 位于 1 + 32 = 33，占 8 字节
+    $forged = $wire;
+    $ts = pack('P', time() + 3600);
+    for ($i = 0; $i < 8; $i++) {
+        $forged[33 + $i] = $ts[$i];
+    }
+
+    $unsealer = buildUnsealer($bob);
+
+    expect(fn () => $unsealer->unseal($forged))
+        ->toThrow(CryptoException::class);
+});
+
 // 对抗式：重放 nonce
 test('unseal rejects replayed nonce', function () {
     $alice = KeyPair::generate();
@@ -208,29 +268,44 @@ test('unseal rejects replayed nonce', function () {
         ->toThrow(ReplayException::class);
 });
 
-// 对抗式：过期时间戳
+// 对抗式：过期时间戳（合法构造的 wire）
 test('unseal rejects expired timestamp', function () {
     $alice = KeyPair::generate();
     $bob = KeyPair::generate();
 
-    $sealer = new Sealer(
-        new KeyExchange(),
-        new JsonSerializer(),
-    );
-
-    $wire = $sealer->seal(bin2hex($alice->exchangePublicKey), $alice->exchangeSecretKey, $bob->exchangePublicKey, 'x');
-
-    // 手动将 timestamp 改为 epoch 0，远早于当前时间
-    // timestamp 位置: 1 + 32 = 33，占 8 字节
-    $tsOffset = 33;
-    for ($i = 0; $i < 8; $i++) {
-        $wire[$tsOffset + $i] = chr(0);
-    }
+    $wire = sealWithTimestamp($alice, $bob, 'x', time() - 3600);
 
     $unsealer = buildUnsealer($bob);
 
     expect(fn () => $unsealer->unseal($wire))
         ->toThrow(ReplayException::class);
+});
+
+// 对抗式：未来时间戳
+test('unseal rejects future timestamp', function () {
+    $alice = KeyPair::generate();
+    $bob = KeyPair::generate();
+
+    $wire = sealWithTimestamp($alice, $bob, 'x', time() + 3600);
+
+    $unsealer = buildUnsealer($bob);
+
+    expect(fn () => $unsealer->unseal($wire))
+        ->toThrow(ReplayException::class);
+});
+
+// 解密失败时不得写入 nonce（防止垃圾请求占存储）
+test('garbage wire does not write nonce', function () {
+    $bob = KeyPair::generate();
+    $nonceStore = new ArrayNonceStore();
+    $unsealer = buildUnsealer($bob, 300, $nonceStore);
+
+    $garbage = chr(2).random_bytes(60).random_bytes(24).random_bytes(48);
+
+    expect(fn () => $unsealer->unseal($garbage))
+        ->toThrow(CryptoException::class);
+
+    expect($nonceStore->storeCalls)->toBe(0);
 });
 
 // 测试无密钥时的异常

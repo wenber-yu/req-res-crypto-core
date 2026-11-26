@@ -3,6 +3,7 @@
   "description": "PHP request-response encryption core: Ed25519 signing, X25519 key exchange, XChaCha20-Poly1305 AEAD encryption. Zero framework dependencies.",
   "type": "library",
   "license": "MIT",
+  "version": "0.1.2",
   "authors": [
     {
       "name": "wenbo",
@@ -11,9 +12,7 @@
   ],
   "require": {
     "php": ">=8.3",
-    "ext-sodium": "*",
-    "ext-pdo": "*",
-    "ext-redis": "*"
+    "ext-sodium": "*"
   },
   "require-dev": {
     "pestphp/pest": "^3.0",

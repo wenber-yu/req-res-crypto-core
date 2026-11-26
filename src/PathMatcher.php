@@ -8,8 +8,10 @@ namespace Wenbo\ReqResCrypto\Core;
  * 路径模式匹配工具。
  *
  * 支持通配符：
- * - *   匹配不包含 / 的任意字符
- * - **  匹配任意字符（含 /），递归匹配多段
+ * - *   匹配不包含 / 的任意字符（单段）
+ * - **  匹配任意字符（含 /），递归匹配多段；不匹配斜杠前的父路径
+ *
+ * 注意：`/api/public/**` 不会匹配 `/api/public` 本身，如需同时放行父路径请显式配置两条。
  */
 final class PathMatcher
 {
@@ -21,24 +23,12 @@ final class PathMatcher
      */
     public static function matches(string $path, string $pattern): bool
     {
-        // 双星号 ** 递归匹配多段
-        if (str_contains($pattern, '**')) {
-            $prefix = rtrim(str_replace('**', '', $pattern), '/');
-            if ($prefix === '' || str_starts_with($path, $prefix)) {
-                return true;
-            }
-            return false;
-        }
+        $quoted = preg_quote($pattern, '#');
+        // 先处理 **（递归多段），再处理 *（单段）
+        $regex = str_replace('\*\*', '.*', $quoted);
+        $regex = str_replace('\*', '[^/]*', $regex);
 
-        // 单星号 * 匹配单段
-        if (str_contains($pattern, '*')) {
-            $quoted = preg_quote($pattern, '#');
-            $quoted = str_replace('\*', '[^/]*', $quoted);
-
-            return (bool) preg_match('#^' . $quoted . '$#', $path);
-        }
-
-        return $path === $pattern;
+        return (bool) preg_match('#^' . $regex . '$#', $path);
     }
 
     /**

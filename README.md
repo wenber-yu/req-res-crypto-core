@@ -13,21 +13,45 @@ AEAD 内建的 Poly1305 MAC 提供数据认证，无需额外的 Ed25519 签名�
 
 ## Wire Format
 
-唯一加密格式（请求和响应共用）：
+### v2（兼容模式，请求和响应共用）
 
 ```
 ┌─────────┬───────────────────┬───────────┬───────────────────────┐
-│ version │ exchange_pubkey   │ timestamp │ nonce(12) + ciphertext│
+│ version │ exchange_pubkey   │ timestamp │ nonce(24) + ciphertext│
 │  1 byte │     32 bytes      │  8 bytes  │        变长            │
 └─────────┴───────────────────┴───────────┴───────────────────────┘
 ```
 
-- **version**: 固定 `0x01`
+- **version**: 固定 `0x02`
 - **exchange_pubkey**: 己方 X25519 公钥，直接嵌入 wire
 - **timestamp**: Unix 时间戳（小端序），防重放时间窗口校验
-- **body**: `nonce(12) || ciphertext`，XChaCha20-Poly1305 IETF AEAD
+- **body**: `nonce(24) || ciphertext`，XChaCha20-Poly1305 IETF AEAD
 
-最小有效长度：`1 + 32 + 8 + 12 + 1 = 54` 字节。
+最小有效长度：`1 + 32 + 8 + 24 + 1 = 66` 字节。
+
+> **AAD**：前 41 字节 header（`version || exchange_pubkey || timestamp`）作为 AEAD 附加认证数据。
+> 任何对 header 的篡改都会导致解密失败，因此时间戳与公钥无法被无痕改写。
+
+### v3（会话模式，双向会话级前向保密）
+
+请求：
+
+```
+version(3) | session_id(16) | client_eph_pub(32) | timestamp(8) | nonce(24) | ciphertext
+```
+
+响应：
+
+```
+version(3) | session_id(16) | timestamp(8) | nonce(24) | ciphertext
+```
+
+- 先调用 `GET /req-res-crypto/handshake` 获取带 Ed25519 签名的服务端临时 X25519 公钥
+- `shared = X25519(临时私钥, 对方临时公钥)`
+- 请求密钥：`BLAKE2b-256(shared || "req-res-crypto:v3:request" || header)`
+- 响应密钥：`BLAKE2b-256(shared || "req-res-crypto:v3:response" || header)`
+- 服务端只在 `SessionStoreInterface` 中按 `session_id` 保存临时私钥，TTL 到期删除；静态密钥不参与会话加解密
+- `Unsealer` 同时接受 v2 / v3，v2 请求仍由静态交换密钥处理
 
 ## 安装
 
@@ -75,21 +99,57 @@ $unsealer = new Unsealer(
     nonceStore: $nonceStore,         // 实现 NonceStoreInterface
     serializer: new JsonSerializer(),
     timeWindow: 300,                 // 时间容差（秒），默认 300
+    nonceTtl: 600,                   // nonce 去重记录保留时间（秒），默认 600
 );
 
-$data = $unsealer->unseal(base64_decode($wire));
+/** @var \Wenbo\ReqResCrypto\Core\Unsealed $unsealed */
+$unsealed = $unsealer->unseal(base64_decode($wire));
 
-// 获取客户端 X25519 公钥（用于响应加密）
-$clientPubKey = $unsealer->getClientExchangePubKey();
+$data = $unsealed->data;
+
+// 客户端 X25519 公钥（用于加密响应）随返回值交出，Unsealer 不保存任何请求态
+$clientPubKey = $unsealed->clientExchangePublicKey;
+
+// v3 会话请求会额外返回 session_id（二进制 16 字节），响应方据此走会话加密
+if ($unsealed->session) {
+    $sessionId = $unsealed->sessionId;
+}
 ```
 
+`Unsealer` 是无状态的，可安全地在多个协程/请求间共享同一个实例。
+
 解密流程：
-1. 解析 version、exchange_pubkey、timestamp
-2. 时间窗口校验（默认 ±300 秒）
-3. Nonce 去重（通过 `NonceStoreInterface`）
-4. 获取服务端私钥，计算 ECDH 共享密钥
-5. XChaCha20-Poly1305 解密
+1. 解析 version（2 / 3）
+2. v2：取静态交换私钥做 ECDH；v3：按 session_id 从 SessionStore 取临时私钥做 ECDH
+3. XChaCha20-Poly1305 解密（header 作为 AAD 参与认证）
+4. 时间窗口校验（默认 ±300 秒）
+5. Nonce 去重（解密成功后才写入，避免垃圾请求占存储）
 6. JSON 反序列化
+
+### 会话握手（v3 前向保密）
+
+```php
+use Wenbo\ReqResCrypto\Core\HandshakeService;
+use Wenbo\ReqResCrypto\Core\SessionSealer;
+use Wenbo\ReqResCrypto\Core\KeyDerivation;
+use Wenbo\ReqResCrypto\Core\JsonSerializer;
+
+// 实现 SessionStoreInterface（缓存/Redis），保存 session_id -> 服务端临时私钥
+$handshakeService = new HandshakeService($keyProvider, $sessionStore);
+
+$handshake = $handshakeService->issue(600); // 会话有效期 600 秒
+$json = $handshake->toArray();              // 直接作为握手接口响应
+
+$sessionSealer = new SessionSealer(new KeyDerivation(), new JsonSerializer());
+$responseWire = $sessionSealer->sealResponse(
+    $sessionStore->get($unsealed->sessionId),
+    $unsealed->clientExchangePublicKey,
+    $unsealed->sessionId,
+    ['ok' => true],
+);
+```
+
+`HandshakePayload` 定义了握手响应的待签字节（`sig_version = 3`），与 JS 端 `buildHandshakePayload()` 逐字节一致。
 
 ### KeyPair（密钥对生成）
 
@@ -142,12 +202,19 @@ $data = $serializer->unserialize('{"key":"value"}');       // → 关联数组
 final readonly class ServerKey
 {
     public string $keyId;             // 8 字符 hex
-    public string $signSecretKey;     // Ed25519 签名私钥（二进制）
-    public string $signPublicKey;     // Ed25519 签名公钥（二进制）
+    public string $signSecretKey;     // Ed25519 签名私钥（二进制，用于签发公钥响应）
+    public string $signPublicKey;     // Ed25519 签名公钥（二进制，下发给客户端验签）
     public string $exchangeSecretKey; // X25519 交换私钥（二进制）
     public string $exchangePublicKey; // X25519 交换公钥（二进制）
 }
 ```
+
+> `sign_*` 字段用于**公钥下发响应签名**：服务端用 `signSecretKey` 签发
+> `ServerKeysPayload`，客户端用 `signPublicKey` 验签。业务报文本身不额外签名，
+> 由 AEAD 的 Poly1305 MAC 认证。
+>
+> 边界：Ed25519 无法建立首次信任。首次要么依赖 HTTPS + TOFU，要么在前端内置
+> 根公钥（`rootSignPublicKey`）；服务端被攻破、客户端被 XSS 篡改本地存储均不在防护范围内。
 
 ### PathMatcher（路径模式匹配）
 
@@ -157,11 +224,15 @@ final readonly class ServerKey
 use Wenbo\ReqResCrypto\Core\PathMatcher;
 
 PathMatcher::matches('/api/users/123', '/api/**');   // true
-PathMatcher::matches('/api/v2/list', '/api/*');      // true
-PathMatcher::matches('/api/v2/x/y', '/api/*');       // false（跨段）
+PathMatcher::matches('/api/v2', '/api/*');           // true
+PathMatcher::matches('/api/v2/list', '/api/*');      // false（跨段）
+PathMatcher::matches('/api/publicity/list', '/api/public/**'); // false（严格边界）
 
 PathMatcher::matchesAny('/health', ['/api/**', '/health']); // true
 ```
+
+> `**` 不会匹配父路径本身：`/api/public/**` 不匹配 `/api/public`，
+> 如需同时放行父路径请配置 `/api/public` 与 `/api/public/**` 两条。
 
 框架适配包用此工具实现 `skip_routes` 配置。
 

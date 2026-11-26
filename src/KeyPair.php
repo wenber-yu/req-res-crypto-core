@@ -65,6 +65,6 @@ final readonly class KeyPair
      */
     public function keyId(): string
     {
-        return bin2hex(mb_substr($this->signPublicKey, 0, 4, '8bit'));
+        return bin2hex(substr($this->signPublicKey, 0, 4));
     }
 }

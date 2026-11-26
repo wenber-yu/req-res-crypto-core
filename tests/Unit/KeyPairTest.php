@@ -58,7 +58,7 @@ test('keyId is 8 hex chars and deterministic', function () {
 test('keyId matches first 4 bytes of sign public key', function () {
     $pair = KeyPair::generate();
 
-    expect($pair->keyId())->toBe(bin2hex(mb_substr($pair->signPublicKey, 0, 4, '8bit')));
+    expect($pair->keyId())->toBe(bin2hex(substr($pair->signPublicKey, 0, 4)));
 });
 
 // 对抗式审查：每个 generate 唯一

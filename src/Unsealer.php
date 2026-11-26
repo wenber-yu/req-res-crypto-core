@@ -4,25 +4,36 @@ declare(strict_types=1);
 
 namespace Wenbo\ReqResCrypto\Core;
 
-use SensitiveParameter;
 use Wenbo\ReqResCrypto\Core\Exceptions\CryptoException;
 use Wenbo\ReqResCrypto\Core\Exceptions\KeyException;
 use Wenbo\ReqResCrypto\Core\Exceptions\ReplayException;
+use Wenbo\ReqResCrypto\Core\Exceptions\SessionException;
 
 final class Unsealer implements UnsealerInterface
 {
-    private const VERSION = 1;
+    private const VERSION_2 = 2;
+    private const VERSION_3 = 3;
+
     private const EXCHANGE_PUBKEY_LEN = SODIUM_CRYPTO_KX_PUBLICKEYBYTES; // 32
+    private const SESSION_ID_LEN = 16;
     private const TIMESTAMP_LEN = 8;
-    private const NONCE_LEN = SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES;
-    private const HEADER_LEN = 1 + self::EXCHANGE_PUBKEY_LEN + self::TIMESTAMP_LEN; // 41
-    private const MIN_WIRE_LEN = self::HEADER_LEN + self::NONCE_LEN + 1; // 54
+    private const NONCE_LEN = SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES; // 24
+
+    /** v2 header: version(1) || exchange_pubkey(32) || timestamp(8) */
+    private const V2_HEADER_LEN = 1 + self::EXCHANGE_PUBKEY_LEN + self::TIMESTAMP_LEN; // 41
+    private const V2_MIN_WIRE_LEN = self::V2_HEADER_LEN + self::NONCE_LEN + 1; // 66
+
+    /** v3 request header: version(1) || session_id(16) || client_eph_pub(32) || timestamp(8) */
+    private const V3_HEADER_LEN = 1 + self::SESSION_ID_LEN + self::EXCHANGE_PUBKEY_LEN + self::TIMESTAMP_LEN; // 57
+    private const V3_MIN_WIRE_LEN = self::V3_HEADER_LEN + self::NONCE_LEN + 1; // 82
 
     /** 默认时间容差（秒） */
     private int $timeWindow;
 
-    /** 上一次 unseal 从 wire 中提取的客户端交换公钥（二进制） */
-    private ?string $clientExchangePubKey = null;
+    /** nonce 去重记录的保留时间（秒） */
+    private int $nonceTtl;
+
+    private KeyDerivation $keyDerivation;
 
     public function __construct(
         private KeyExchange $keyExchange,
@@ -30,55 +41,126 @@ final class Unsealer implements UnsealerInterface
         private NonceStoreInterface $nonceStore,
         private SerializerInterface $serializer,
         int $timeWindow = 300,
+        int $nonceTtl = 600,
+        private ?SessionStoreInterface $sessionStore = null,
+        ?KeyDerivation $keyDerivation = null,
     ) {
         $this->timeWindow = $timeWindow;
-    }
-
-    /**
-     * 返回上一次 unseal 从 wire 提取的客户端交换公钥（二进制）。
-     */
-    public function getClientExchangePubKey(): ?string
-    {
-        return $this->clientExchangePubKey;
+        $this->nonceTtl = $nonceTtl;
+        $this->keyDerivation = $keyDerivation ?? new KeyDerivation();
     }
 
     /**
      * 解密请求 wire format，防重放。
      *
-     * Wire format: version(1) || exchange_pubkey(32) || timestamp(8) || nonce(12) || ciphertext
+     * v2: version(1) || exchange_pubkey(32) || timestamp(8) || nonce(24) || ciphertext
+     * v3: version(1) || session_id(16) || client_eph_pub(32) || timestamp(8) || nonce(24) || ciphertext
      *
-     * 客户端公钥直接嵌入 wire 中，服务端无需查询 KeyProvider 即可完成 ECDH。
+     * header 作为 AEAD 的 AAD 参与认证，任何对 version / 公钥 / 时间戳的改写都会导致解密失败。
      *
      * @param string $wire 二进制 wire format
-     * @return mixed       原始数据
      *
-     * @throws CryptoException|ReplayException|KeyException
+     * @throws CryptoException|ReplayException|KeyException|SessionException
      */
-    public function unseal(string $wire): mixed
+    public function unseal(string $wire): Unsealed
     {
-        $this->clientExchangePubKey = null;
-
-        if (strlen($wire) < self::MIN_WIRE_LEN) {
+        if ($wire === '') {
             throw new CryptoException('无效的请求体: 长度不足');
         }
 
-        $offset = 0;
+        return match (ord($wire[0])) {
+            self::VERSION_2 => $this->unsealV2($wire),
+            self::VERSION_3 => $this->unsealV3($wire),
+            default => throw new CryptoException(sprintf('不支持的协议版本: %d', ord($wire[0]))),
+        };
+    }
 
-        // Version
-        $version = ord($wire[$offset]);
-        $offset += 1;
-        if ($version !== self::VERSION) {
-            throw new CryptoException(sprintf('不支持的协议版本: %d', $version));
+    /**
+     * @throws CryptoException|ReplayException|KeyException
+     */
+    private function unsealV2(string $wire): Unsealed
+    {
+        if (strlen($wire) < self::V2_MIN_WIRE_LEN) {
+            throw new CryptoException('无效的请求体: 长度不足');
         }
 
-        // 客户端交换公钥（32 字节，直接嵌入 wire）
-        $clientExchangePublicKey = mb_substr($wire, $offset, self::EXCHANGE_PUBKEY_LEN, '8bit');
-        $this->clientExchangePubKey = $clientExchangePublicKey;
-        $offset += self::EXCHANGE_PUBKEY_LEN;
+        $header = substr($wire, 0, self::V2_HEADER_LEN);
+        $clientExchangePublicKey = substr($wire, 1, self::EXCHANGE_PUBKEY_LEN);
+        $timestamp = $this->readTimestamp($wire, 1 + self::EXCHANGE_PUBKEY_LEN);
+        $body = substr($wire, self::V2_HEADER_LEN);
 
-        // Timestamp
-        $timestampBytes = mb_substr($wire, $offset, self::TIMESTAMP_LEN, '8bit');
-        $timestamp = unpack('P', $timestampBytes)[1];
+        $currentKey = $this->keyProvider->getCurrentKey();
+        if ($currentKey === null) {
+            throw KeyException::notFound('current');
+        }
+
+        $sharedKey = $this->keyExchange->computeSharedKey(
+            $currentKey->exchangeSecretKey,
+            $clientExchangePublicKey,
+        );
+
+        $payload = $this->decrypt($sharedKey, $body, $header, $timestamp);
+
+        return new Unsealed(
+            $this->serializer->unserialize($payload),
+            $clientExchangePublicKey,
+        );
+    }
+
+    /**
+     * @throws CryptoException|ReplayException|SessionException
+     */
+    private function unsealV3(string $wire): Unsealed
+    {
+        if (strlen($wire) < self::V3_MIN_WIRE_LEN) {
+            throw new CryptoException('无效的请求体: 长度不足');
+        }
+
+        $sessionId = substr($wire, 1, self::SESSION_ID_LEN);
+        $clientEphemeralPublicKey = substr($wire, 1 + self::SESSION_ID_LEN, self::EXCHANGE_PUBKEY_LEN);
+        $timestamp = $this->readTimestamp($wire, 1 + self::SESSION_ID_LEN + self::EXCHANGE_PUBKEY_LEN);
+        $header = substr($wire, 0, self::V3_HEADER_LEN);
+        $body = substr($wire, self::V3_HEADER_LEN);
+
+        if ($this->sessionStore === null) {
+            throw SessionException::unavailable();
+        }
+
+        $serverEphemeralSecretKey = $this->sessionStore->get($sessionId);
+        if ($serverEphemeralSecretKey === null) {
+            throw SessionException::notFound();
+        }
+
+        $sharedKey = $this->keyExchange->computeSharedKey(
+            $serverEphemeralSecretKey,
+            $clientEphemeralPublicKey,
+        );
+
+        $key = $this->keyDerivation->derive($sharedKey, KeyDerivation::REQUEST_DOMAIN, $header);
+        $payload = $this->decrypt($key, $body, $header, $timestamp);
+
+        return new Unsealed(
+            $this->serializer->unserialize($payload),
+            $clientEphemeralPublicKey,
+            $sessionId,
+            true,
+        );
+    }
+
+    private function readTimestamp(string $wire, int $offset): int
+    {
+        return unpack('P', substr($wire, $offset, self::TIMESTAMP_LEN))[1];
+    }
+
+    /**
+     * 解密并完成时间窗口 / nonce 校验。
+     *
+     * @throws CryptoException|ReplayException
+     */
+    private function decrypt(string $key, string $body, string $header, int $timestamp): string
+    {
+        // 先解密（header 作为 AAD 参与认证），成功后才信任时间戳与 nonce
+        $payload = (new Encrypter($key))->decrypt($body, $header);
 
         $now = time();
         if ($timestamp > $now + $this->timeWindow) {
@@ -88,30 +170,12 @@ final class Unsealer implements UnsealerInterface
             throw ReplayException::expiredTimestamp();
         }
 
-        // Body: nonce + ciphertext
-        $body = mb_substr($wire, self::HEADER_LEN, null, '8bit');
-
-        // Nonce 防重放：原子写入，避免 check-then-store 竞态
-        $nonce = mb_substr($body, 0, self::NONCE_LEN, '8bit');
-        if (! $this->nonceStore->store($nonce, $this->timeWindow)) {
+        // Nonce 防重放：解密成功后再写入，避免垃圾请求占用存储
+        $nonce = substr($body, 0, self::NONCE_LEN);
+        if (! $this->nonceStore->store($nonce, $this->nonceTtl)) {
             throw ReplayException::duplicateNonce();
         }
 
-        // 获取当前密钥（一次调用获取所有字段，避免 N+1 查询）
-        $currentKey = $this->keyProvider->getCurrentKey();
-        if ($currentKey === null) {
-            throw KeyException::notFound('current');
-        }
-
-        // ECDH：服务端 X25519 私钥 + 客户端 X25519 公钥
-        $sharedKey = $this->keyExchange->computeSharedKey(
-            $currentKey->exchangeSecretKey,
-            $clientExchangePublicKey,
-        );
-
-        $encrypter = new Encrypter($sharedKey);
-        $payload = $encrypter->decrypt($body);
-
-        return $this->serializer->unserialize($payload);
+        return $payload;
     }
 }
